@@ -1,0 +1,184 @@
+name: KeyBox desktop candidates
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: |
+          CGO_ENABLED=0 go build -o fixture-cli ./cmd/keybox
+          python3 scripts/interop.py produce fixture-cli shared-fixture fixture-work
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-fixture
+          path: shared-fixture/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          # The uploaded key only decrypts the disposable test payload.
+
+  native:
+    needs: fixture
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os: linux
+            arch: amd64
+          - runner: windows-2025
+            os: windows
+            arch: amd64
+          - runner: macos-15
+            os: darwin
+            arch: arm64
+          - runner: macos-15-intel
+            os: darwin
+            arch: amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc pkg-config libgl1-mesa-dev libgl1-mesa-dri xorg-dev xvfb xauth x11-utils fonts-noto-cjk
+          python3 -m pip install Pillow
+      - if: matrix.os == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - if: matrix.os == 'windows'
+        shell: msys2 {0}
+        run: cygpath -w /ucrt64/bin >> "$(cygpath -u "$GITHUB_PATH")"
+      - name: Verify native architecture
+        env:
+          TARGET: ${{ matrix.os }}/${{ matrix.arch }}
+        run: test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "$TARGET"
+      - name: Test on host OS
+        env:
+          CGO_ENABLED: '1'
+        run: go test -count=1 -v ./... 2>&1 | tee go-tests.log
+      - name: Build host binaries
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          mkdir -p build
+          if [[ "$TARGET_OS" == windows ]]; then
+            CGO_ENABLED=0 go build -trimpath -o build/keybox.exe ./cmd/keybox
+            CGO_ENABLED=1 go build -trimpath -ldflags="-H=windowsgui -extldflags=-static" -o build/keybox-gui.exe ./cmd/keybox-gui
+            CGO_ENABLED=1 go build -tags releasecheck -o build/keybox-nativecheck.exe ./cmd/keybox-nativecheck
+          elif [[ "$TARGET_OS" == linux ]]; then
+            CGO_ENABLED=0 go build -trimpath -o build/keybox ./cmd/keybox
+            CGO_ENABLED=1 go build -trimpath -o build/keybox-gui ./cmd/keybox-gui
+            CGO_ENABLED=1 go build -tags releasecheck -o build/keybox-nativecheck ./cmd/keybox-nativecheck
+          else
+            CGO_ENABLED=1 go build -trimpath -o build/keybox ./cmd/keybox
+            CGO_ENABLED=1 go build -trimpath -o build/keybox-gui ./cmd/keybox-gui
+            CGO_ENABLED=1 go build -tags releasecheck -o build/keybox-nativecheck ./cmd/keybox-nativecheck
+          fi
+      - if: matrix.os == 'linux'
+        run: python3 tests/terminal_test.py build/keybox
+      - name: Native desktop flow and screenshots
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          mkdir -p native-evidence
+          if [[ "$TARGET_OS" == linux ]]; then
+            LIBGL_ALWAYS_SOFTWARE=1 KEYBOX_NATIVE_CAPTURE="$PWD/scripts/capture_x11.py" xvfb-run -a -s '-screen 0 1440x1000x24' build/keybox-nativecheck native-evidence | tee native-evidence/run.log
+          elif [[ "$TARGET_OS" == windows ]]; then
+            build/keybox-nativecheck.exe native-evidence | tee native-evidence/run.log
+          else
+            build/keybox-nativecheck native-evidence | tee native-evidence/run.log
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-fixture
+          path: shared-fixture
+      - name: Cross-platform age interchange
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          cli=build/keybox
+          if [[ "$TARGET_OS" == windows ]]; then cli=build/keybox.exe; fi
+          python scripts/interop.py consume "$cli" shared-fixture interchange
+      - name: Package candidate for the host
+        env:
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: python scripts/package_release.py --os "$TARGET_OS" --arch "$TARGET_ARCH" --bin build --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keybox-${{ matrix.os }}-${{ matrix.arch }}-candidate
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: interchange-${{ matrix.os }}-${{ matrix.arch }}
+          path: interchange/roundtrip.age
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            native-evidence/
+            go-tests.log
+
+  verify-interchange:
+    needs: [fixture, native]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-fixture
+          path: shared-fixture
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: interchange-*
+          path: interchange
+      - run: |
+          test "$(find interchange -name roundtrip.age | wc -l)" -eq 4
+          case "$(go env GOHOSTOS)" in
+            windows) cli=fixture-cli.exe; CGO_ENABLED=0 go build -o "$cli" ./cmd/keybox ;;
+            darwin) cli=fixture-cli; CGO_ENABLED=1 go build -o "$cli" ./cmd/keybox ;;
+            linux) cli=fixture-cli; CGO_ENABLED=0 go build -o "$cli" ./cmd/keybox ;;
+          esac
+          python scripts/interop.py verify "$cli" shared-fixture interchange

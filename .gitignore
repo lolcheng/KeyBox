@@ -1,0 +1,9 @@
+/bin/
+/build/
+/dist/
+/.vscode/
+/keybox
+/keybox.exe
+*.age
+*.key
+.keybox-*
